@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { TARGETS } from "@/lib/orbit";
 import { PALETTES } from "@/lib/palettes";
-import { LAP_START, ZoomRenderer } from "@/lib/renderer";
+import { LAP_START, SetupError, ZoomRenderer } from "@/lib/renderer";
 
 const IDLE_MS = 3000;
 
@@ -27,6 +27,7 @@ export default function ZoomPlayer() {
   const [target, setTarget] = useState(0);
   const [palette, setPalette] = useState(Object.keys(PALETTES)[0]);
   const [idle, setIdle] = useState(false);
+  const [started, setStarted] = useState(false);
   const [canFullscreen, setCanFullscreen] = useState(false);
 
   useEffect(() => {
@@ -45,13 +46,18 @@ export default function ZoomPlayer() {
         // Updated every frame, so written straight to the DOM instead of through React.
         r.onStatus = ({ depth, waiting }) => {
           if (canvas.current) canvas.current.ariaBusy = String(waiting);
+          if (!waiting) setStarted(true);
           if (slider.current) slider.current.value = String((depth - LAP_START) / r.lapLength);
           if (readout.current) readout.current.value = magnification(depth);
         };
         r.start();
       },
-      () => {
+      (e) => {
         if (cancelled) return;
+        if (e instanceof SetupError) {
+          console.error(e.message);
+          return setError({ title: "The renderer couldn't start", detail: e.message });
+        }
         setError({
           title: "This browser can't run WebGPU",
           detail: "The zoom is drawn live on your graphics card using WebGPU. Try a current version of Chrome, Edge or Safari.",
@@ -106,6 +112,11 @@ export default function ZoomPlayer() {
   return (
     <main ref={root} className={`player${idle && playing ? " idle" : ""}`}>
       <canvas ref={canvas} aria-label="Continuous zoom into the Mandelbrot set" role="img" />
+      {!started && (
+        <p className="message" role="status">
+          Starting…
+        </p>
+      )}
       <div className="controls">
         <button className="play" onClick={toggle}>
           {playing ? "Pause" : "Play"}

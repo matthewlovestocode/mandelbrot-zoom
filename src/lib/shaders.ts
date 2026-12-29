@@ -121,11 +121,13 @@ ${FULLSCREEN}
 // Two groups of three nested keyframes: the current zoom, and the start of the next lap.
 export const DISPLAY = /* wgsl */ `
 ${FULLSCREEN}
+// Padded to 32 bytes: uniform array elements must be a multiple of 16. Recent Chrome accepts
+// other sizes, but Safari rejects the whole shader.
 struct Layer {
   rot: vec2f,
   scale: f32,
   lod: f32,
-  weight: f32,
+  @size(16) weight: f32,
 }
 struct View {
   canvas: vec2f,

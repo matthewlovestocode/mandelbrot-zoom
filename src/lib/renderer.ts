@@ -13,6 +13,8 @@ const CACHE = 9;
 const LOOKAHEAD = 3;
 const MAX_ITERATIONS = 200_000;
 const PIXEL_BYTES = 24;
+/** Uniform block for the display shader: a 16-byte header, then six 32-byte layers. */
+const VIEW_BYTES = 16 + 6 * 32;
 
 type Keyframe = {
   key: number;
@@ -29,6 +31,9 @@ type Job = {
 };
 
 export type Status = { depth: number; waiting: boolean };
+
+/** WebGPU exists, but this browser rejected our setup. */
+export class SetupError extends Error {}
 
 export class ZoomRenderer {
   depth = LAP_START;
@@ -68,7 +73,16 @@ export class ZoomRenderer {
   static async create(canvas: HTMLCanvasElement): Promise<ZoomRenderer> {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
     if (!adapter) throw new Error("WebGPU is not available");
-    return new ZoomRenderer(canvas, await adapter.requestDevice());
+    const device = await adapter.requestDevice();
+    // Shader and pipeline mistakes are otherwise silent and leave a black canvas.
+    device.pushErrorScope("validation");
+    const renderer = new ZoomRenderer(canvas, device);
+    const error = await device.popErrorScope();
+    if (error) {
+      renderer.destroy();
+      throw new SetupError(error.message);
+    }
+    return renderer;
   }
 
   private constructor(
@@ -104,7 +118,7 @@ export class ZoomRenderer {
     const { UNIFORM, STORAGE, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
     this.params = device.createBuffer({ size: 64, usage: UNIFORM | COPY_DST });
     this.paletteBuffer = device.createBuffer({ size: 96, usage: UNIFORM | COPY_DST });
-    this.viewBuffer = device.createBuffer({ size: 16 + 6 * 24, usage: UNIFORM | COPY_DST });
+    this.viewBuffer = device.createBuffer({ size: VIEW_BYTES, usage: UNIFORM | COPY_DST });
     this.counter = device.createBuffer({ size: 4, usage: STORAGE | COPY_DST | COPY_SRC });
     this.readback = device.createBuffer({ size: 4, usage: MAP_READ | COPY_DST });
     this.blank = device.createTexture({
@@ -116,7 +130,10 @@ export class ZoomRenderer {
     device.lost.then((info) => {
       if (!this.destroyed) this.onError(`The graphics device stopped responding. ${info.message}`);
     });
-    device.addEventListener("uncapturederror", (e) => console.error(e.error.message));
+    device.addEventListener("uncapturederror", (e) => {
+      console.error(e.error.message);
+      if (!this.destroyed) this.onError(e.error.message);
+    });
   }
 
   start() {
@@ -381,7 +398,7 @@ export class ZoomRenderer {
 
   private draw() {
     const { width, height } = this.canvas;
-    const data = new ArrayBuffer(16 + 6 * 24);
+    const data = new ArrayBuffer(VIEW_BYTES);
     const f = new Float32Array(data);
     const textures: GPUTexture[] = Array(6).fill(this.blank);
 
@@ -397,7 +414,7 @@ export class ZoomRenderer {
         const turn = this.angle(frame.key) - this.angle(depth); // screen y points down
         const scale = 2 ** (frame.key - depth);
         const lod = Math.max(0, Math.log2(scale * this.size.ratio));
-        f.set([Math.cos(turn), Math.sin(turn), scale, lod, 1], 4 + slot * 6);
+        f.set([Math.cos(turn), Math.sin(turn), scale, lod, 1], 4 + slot * 8);
         textures[slot] = frame.color;
       }
       return true;
