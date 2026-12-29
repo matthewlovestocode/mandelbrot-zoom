@@ -18,6 +18,9 @@ function magnification(depth: number) {
   return `${(10 ** (log10 - exp)).toFixed(1)}e${exp}×`;
 }
 
+/** The 10¹⁰⁰× Elephant Valley; the 10³⁰× one has the same name. */
+const DEFAULT_TARGET = TARGETS.findIndex((t) => t.name === "Elephant Valley" && t.sizeLog2 < -200);
+
 export default function ZoomPlayer() {
   const root = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -28,7 +31,7 @@ export default function ZoomPlayer() {
   const [error, setError] = useState<{ title: string; detail: string } | null>(null);
   const [playing, setPlaying] = useState(true);
   const [speed, setSpeed] = useState(0.8);
-  const [target, setTarget] = useState(0);
+  const [target, setTarget] = useState(DEFAULT_TARGET);
   const [palette, setPalette] = useState(Object.keys(PALETTES)[0]);
   const [idle, setIdle] = useState(false);
   const [started, setStarted] = useState(false);
@@ -45,7 +48,7 @@ export default function ZoomPlayer() {
         mine = renderer.current = r;
         r.playing = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
         r.setPalette(Object.keys(PALETTES)[0]);
-        r.setTarget(TARGETS[0]);
+        r.setTarget(TARGETS[DEFAULT_TARGET]);
         r.onError = (detail) => setError({ title: "Rendering stopped", detail: `${detail} Reload the page to try again.` });
         // Updated every frame, so written straight to the DOM instead of through React.
         r.onStatus = ({ depth, waiting }) => {
