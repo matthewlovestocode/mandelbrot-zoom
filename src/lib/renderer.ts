@@ -13,9 +13,14 @@ const CACHE = 9;
 const LOOKAHEAD = 3;
 /** GPU time to spend on a keyframe before letting the display draw. */
 const SLICE_MS = 10;
+/** Share of the time between keyframes that may go into rendering one; the rest is headroom. */
+const KEYFRAME_SHARE = 0.65;
+const MAX_KEYFRAME_MS = 900;
+/** Lowest fraction of full resolution (by pixel count) to fall back to on slow GPUs. */
+const MIN_DETAIL = 0.12;
 const MAX_ITERATIONS = 200_000;
 const PIXEL_BYTES = 32;
-const PARAM_BYTES = 64 + 6 * 16;
+const PARAM_BYTES = 64 + 6 * 16 + 16;
 /** Uniform block for the display shader: a 16-byte header, then six 32-byte layers. */
 const VIEW_BYTES = 16 + 6 * 32;
 
@@ -29,6 +34,8 @@ type Keyframe = {
 type Job = {
   frame: Keyframe;
   iterations: number;
+  slice: number;
+  started: number;
   /** Batch size for the next slice. */
   steps: number;
   lastProgress: number;
@@ -64,6 +71,8 @@ export class ZoomRenderer {
   private skips?: GPUBuffer;
   private levelStart: number[] = [];
   private pixels?: GPUBuffer;
+  /** Indices of unfinished pixels; each slice reads one and writes the other. */
+  private lists: GPUBuffer[] = [];
 
   private target!: Target;
   private offset: Scaled = { x: 0, y: 0, exp: 0 };
@@ -72,7 +81,9 @@ export class ZoomRenderer {
   private busy = false;
   /** Batch size for a keyframe's first slice, when every pixel is still active. */
   private firstSteps = 64;
-  private size = { w: 0, h: 0, ratio: 1 };
+  private size = { w: 0, h: 0 };
+  /** Fraction of the full keyframe pixel count currently used. Phones start lower, then adapt. */
+  private detail = window.matchMedia("(pointer: coarse)").matches ? 0.4 : 1;
   private raf = 0;
   private last = 0;
   private pace = 1;
@@ -210,12 +221,16 @@ export class ZoomRenderer {
     this.canvas.height = h;
     // Slightly oversampled, because a keyframe is magnified up to 2x before the next takes over.
     const ratio = Math.min(1.4, Math.sqrt(MAX_KEYFRAME_PIXELS / (w * h)), limit / Math.max(w, h));
-    this.size = { w: Math.max(1, Math.round(w * ratio)), h: Math.max(1, Math.round(h * ratio)), ratio };
+    this.size = { w: Math.max(1, Math.round(w * ratio)), h: Math.max(1, Math.round(h * ratio)) };
     this.pixels?.destroy();
     this.pixels = this.device.createBuffer({
       size: this.size.w * this.size.h * PIXEL_BYTES,
       usage: GPUBufferUsage.STORAGE,
     });
+    this.lists.forEach((l) => l.destroy());
+    this.lists = [0, 1].map(() =>
+      this.device.createBuffer({ size: this.size.w * this.size.h * 4, usage: GPUBufferUsage.STORAGE }),
+    );
     this.clear();
   }
 
@@ -265,7 +280,8 @@ export class ZoomRenderer {
         this.free(old);
         this.frames = this.frames.filter((f) => f !== old);
       }
-      const { w, h } = this.size;
+      const w = Math.max(1, Math.round(this.size.w * Math.sqrt(this.detail)));
+      const h = Math.max(1, Math.round(this.size.h * Math.sqrt(this.detail)));
       const { TEXTURE_BINDING, STORAGE_BINDING, RENDER_ATTACHMENT } = GPUTextureUsage;
       const frame: Keyframe = {
         key,
@@ -283,7 +299,7 @@ export class ZoomRenderer {
         }),
       };
       this.frames.push(frame);
-      this.job = { frame, iterations: 0, steps: this.firstSteps, lastProgress: 0, remaining: w * h };
+      this.job = { frame, iterations: 0, slice: 0, started: performance.now(), steps: this.firstSteps, lastProgress: 0, remaining: w * h };
     }
     this.advance(this.job).catch((e) => {
       if (!this.destroyed) this.onError(String(e));
@@ -295,7 +311,7 @@ export class ZoomRenderer {
     this.busy = true;
     try {
       const { device } = this;
-      const { w, h } = this.size;
+      const { width: w, height: h } = job.frame.raw;
       const { steps } = job;
       const first = job.iterations === 0;
       const data = new ArrayBuffer(PARAM_BYTES);
@@ -319,6 +335,7 @@ export class ZoomRenderer {
         f.set([Number(this.target.re), Number(this.target.im), 2 ** -key, 0], 12);
       }
       u.set(this.levelStart, 16);
+      u[40] = job.remaining;
       device.queue.writeBuffer(this.params, 0, data);
 
       const encoder = device.createCommandEncoder();
@@ -336,10 +353,12 @@ export class ZoomRenderer {
             { binding: 3, resource: { buffer: this.counter } },
             { binding: 4, resource: job.frame.raw.createView() },
             { binding: 5, resource: { buffer: this.skips! } },
+            { binding: 6, resource: { buffer: this.lists[job.slice % 2] } },
+            { binding: 7, resource: { buffer: this.lists[1 - (job.slice % 2)] } },
           ],
         }),
       );
-      pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+      pass.dispatchWorkgroups(first ? Math.ceil(w / 8) * Math.ceil(h / 8) : Math.ceil(job.remaining / 64));
       pass.end();
       encoder.copyBufferToBuffer(this.counter, 0, this.readback, 0, 4);
       const begin = performance.now();
@@ -351,12 +370,13 @@ export class ZoomRenderer {
       // Batches grow as pixels finish. The first one is tuned separately, because starting a full
       // frame with the large batches that suit a nearly finished one would freeze the display.
       const factor = Math.min(2, Math.max(0.2, SLICE_MS / elapsed));
-      job.steps = Math.round(Math.min(4096, Math.max(8, steps * factor)));
+      job.steps = Math.round(Math.min(4096, Math.max(4, steps * factor)));
       if (first) this.firstSteps = Math.min(256, job.steps);
 
       if (this.job !== job) return; // cancelled while the GPU was working
       const total = w * h;
       job.iterations += steps;
+      job.slice++;
       if (job.remaining - remaining > total * 2e-5) job.lastProgress = job.iterations;
       job.remaining = remaining;
       // Pixels still going long after the last ones escaped are taken to be inside the set.
@@ -368,12 +388,22 @@ export class ZoomRenderer {
         this.paint(paint, job.frame);
         device.queue.submit([paint.finish()]);
         job.frame.ready = true;
+        this.adapt(total, performance.now() - job.started);
         this.job = null;
       }
     } finally {
       this.busy = false;
       if (!this.destroyed && this.job) this.schedule();
     }
+  }
+
+  /** Picks the next keyframe's pixel count so that this GPU keeps up with the zoom. */
+  private adapt(pixels: number, elapsed: number) {
+    const full = this.size.w * this.size.h;
+    const budget = Math.min(MAX_KEYFRAME_MS, (KEYFRAME_SHARE * 1000) / this.speed);
+    const ideal = (pixels * budget) / elapsed / full;
+    // Drop quickly, recover gradually, so that one easy keyframe does not cause a stall.
+    this.detail = Math.min(1, Math.max(MIN_DETAIL, Math.min(ideal, this.detail * 1.25)));
   }
 
   private paint(encoder: GPUCommandEncoder, frame: Keyframe) {
@@ -441,7 +471,7 @@ export class ZoomRenderer {
         const slot = group * 3 + i;
         const turn = this.angle(frame.key) - this.angle(depth); // screen y points down
         const scale = 2 ** (frame.key - depth);
-        const lod = Math.max(0, Math.log2(scale * this.size.ratio));
+        const lod = Math.max(0, Math.log2((scale * frame.raw.width) / width));
         f.set([Math.cos(turn), Math.sin(turn), scale, lod, 1], 4 + slot * 8);
         textures[slot] = frame.color;
       }

@@ -16,6 +16,7 @@ struct Params {
   origin: vec2f,
   toSet: vec2f,
   levelStart: array<vec4u, 6>,
+  count: u32, // pixels in the active list
 }
 struct Scaled {
   m: vec2f,
@@ -37,7 +38,6 @@ struct Skip {
   maxZ: i32, // log2 limits on the offsets this shortcut is valid for
   maxC: i32,
 }
-const DONE = 0xffffffffu;
 const MIN_LEVEL = 3u;
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -46,6 +46,9 @@ const MIN_LEVEL = 3u;
 @group(0) @binding(3) var<storage, read_write> remaining: atomic<u32>;
 @group(0) @binding(4) var image: texture_storage_2d<rg32float, write>;
 @group(0) @binding(5) var<storage, read> skips: array<Skip>;
+// Pixels still iterating, packed together so that no GPU lanes idle on finished ones.
+@group(0) @binding(6) var<storage, read> active_: array<u32>;
+@group(0) @binding(7) var<storage, read_write> survivors: array<u32>;
 
 fn mul(a: vec2f, b: vec2f) -> vec2f {
   return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
@@ -78,23 +81,32 @@ fn solid(c: vec2f) -> bool {
   return q * (q + x) < 0.25 * c.y * c.y || dot(d, d) < 0.0625;
 }
 
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (any(id.xy >= P.size)) { return; }
-  let at = id.y * P.size.x + id.x;
   var s: Pixel;
-  s.dzExp = P.exp;
-  s.derExp = P.exp;
-  if (P.reset == 0u) { s = pixels[at]; }
-  if (s.ref_ == DONE) { return; }
+  var at: u32;
+  var xy: vec2u;
+  if (P.reset == 1u) {
+    // First slice: walk the image in 8x8 tiles.
+    let tile = id.x / 64u;
+    let across = (P.size.x + 7u) / 8u;
+    xy = vec2u(tile % across, tile / across) * 8u + vec2u(id.x % 8u, (id.x / 8u) % 8u);
+    if (any(xy >= P.size)) { return; }
+    at = xy.y * P.size.x + xy.x;
+    s.dzExp = P.exp;
+    s.derExp = P.exp;
+  } else {
+    if (id.x >= P.count) { return; }
+    at = active_[id.x];
+    xy = vec2u(at % P.size.x, at / P.size.x);
+    s = pixels[at];
+  }
 
-  let px = (vec2f(id.xy) + 0.5 - 0.5 * vec2f(P.size)) * vec2f(1.0, -1.0);
+  let px = (vec2f(xy) + 0.5 - 0.5 * vec2f(P.size)) * vec2f(1.0, -1.0);
   let dc = Scaled(P.offset + mul(px, P.rot) * P.pixel, P.exp);
   let pixel = Scaled(vec2f(P.pixel, 0.0), P.exp);
   if (P.reset == 1u && any(P.toSet != vec2f(0.0)) && solid(P.origin + mul(dc.m, P.toSet))) {
-    textureStore(image, id.xy, vec4f(-1.0, 0.0, 0.0, 0.0));
-    s.ref_ = DONE;
-    pixels[at] = s;
+    textureStore(image, xy, vec4f(-1.0, 0.0, 0.0, 0.0));
     return;
   }
 
@@ -173,8 +185,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let smooth_ = f32(iter) + 1.0 - log2(0.5 * log2(m));
         // Estimated distance to the set, in pixels.
         let slope = max(length(der.m), 1e-20) * pow2(clamp(der.e, -60, 60));
-        textureStore(image, id.xy, vec4f(smooth_, sqrt(m) * log(m) / slope, 0.0, 0.0));
-        pixels[at].ref_ = DONE;
+        textureStore(image, xy, vec4f(smooth_, sqrt(m) * log(m) / slope, 0.0, 0.0));
         return;
       }
       if (big(z) < big(d)) {
@@ -199,8 +210,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     }
   }
   pixels[at] = Pixel(dz.m, der.m, dz.e, der.e, n, iter);
-  if (P.reset == 1u) { textureStore(image, id.xy, vec4f(-1.0, 0.0, 0.0, 0.0)); }
-  atomicAdd(&remaining, 1u);
+  if (P.reset == 1u) { textureStore(image, xy, vec4f(-1.0, 0.0, 0.0, 0.0)); }
+  survivors[atomicAdd(&remaining, 1u)] = at;
 }`;
 
 const FULLSCREEN = /* wgsl */ `
