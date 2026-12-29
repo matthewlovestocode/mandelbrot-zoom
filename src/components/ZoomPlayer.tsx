@@ -1,11 +1,15 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { TARGETS } from "@/lib/orbit";
+import { TARGETS, type Target } from "@/lib/orbit";
 import { PALETTES } from "@/lib/palettes";
 import { LAP_START, SetupError, ZoomRenderer } from "@/lib/renderer";
 
 const IDLE_MS = 3000;
+const DEPTHS = [
+  { label: "Zoom to 10³⁰×", includes: (t: Target) => t.sizeLog2 > -200 },
+  { label: "Zoom to 10¹⁰⁰×", includes: (t: Target) => t.sizeLog2 <= -200 },
+];
 
 function magnification(depth: number) {
   const log10 = Math.max(0, depth - LAP_START) * Math.log10(2);
@@ -161,10 +165,16 @@ export default function ZoomPlayer() {
             renderer.current?.setTarget(TARGETS[i]);
           }}
         >
-          {TARGETS.map((t, i) => (
-            <option key={t.re} value={i}>
-              {t.name}
-            </option>
+          {DEPTHS.map(({ label, includes }) => (
+            <optgroup key={label} label={label}>
+              {TARGETS.map((t, i) =>
+                includes(t) ? (
+                  <option key={t.re} value={i}>
+                    {t.name}
+                  </option>
+                ) : null,
+              )}
+            </optgroup>
           ))}
         </select>
         <select

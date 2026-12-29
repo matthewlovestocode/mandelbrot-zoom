@@ -1,9 +1,12 @@
-// Finds zoom targets: centres of tiny Mandelbrot copies ("minibrots") near 1e-30.
+// Finds zoom targets: centres of tiny Mandelbrot copies ("minibrots") near 1e-DIGITS.
 // From a seed, repeatedly step off-centre and solve for the simplest minibrot nearby,
 // so the path passes through several different kinds of pattern on the way down.
 // Prints candidates; the best-looking ones were copied by hand into src/lib/targets.json.
-// Usage: node scripts/find-targets.mjs [candidates per seed]
-const BITS = 256n;
+// Usage: node scripts/find-targets.mjs [digits=30] [candidates per seed=3] [seed name]
+const DIGITS = Number(process.argv[2] ?? 30);
+// Solving a nucleus of size s needs roughly s squared in absolute precision.
+const BITS = BigInt(Math.ceil((2 * DIGITS + 25) * Math.log2(10)));
+const MAX_PERIOD = 400 * DIGITS;
 const ONE = 1n << BITS;
 
 const fromNum = (x) => {
@@ -16,8 +19,7 @@ const fromNum = (x) => {
 const toNum = (b) => {
   const neg = b < 0n;
   if (neg) b = -b;
-  const drop = Math.max(0, b.toString(2).length - 60);
-  const v = Number(b >> BigInt(drop)) * 2 ** (drop - Number(BITS));
+  const v = Number(b) * 2 ** -Number(BITS); // fine while BITS < 1020
   return neg ? -v : v;
 };
 const step = (x, y, cx, cy) => [((x * x - y * y) >> BITS) + cx, ((x * y) >> (BITS - 1n)) + cy];
@@ -48,7 +50,7 @@ function newton(cx, cy, p) {
     const ux = (a * dx + b * dy) / q, uy = (b * dx - a * dy) / q;
     cx -= fromNum(ux);
     cy -= fromNum(uy);
-    if (Math.hypot(ux, uy) < 1e-62) return [cx, cy];
+    if (Math.hypot(ux, uy) < 10 ** -(2 * DIGITS + 5)) return [cx, cy];
   }
   return null;
 }
@@ -73,7 +75,8 @@ function size(cx, cy, p) {
 const decimal = (b) => {
   const neg = b < 0n;
   if (neg) b = -b;
-  const frac = (((b & (ONE - 1n)) * 10n ** 64n) >> BITS).toString().padStart(64, "0");
+  const n = 2 * DIGITS + 10;
+  const frac = (((b & (ONE - 1n)) * 10n ** BigInt(n)) >> BITS).toString().padStart(n, "0");
   return `${neg ? "-" : ""}${b >> BITS}.${frac}`;
 };
 
@@ -87,14 +90,15 @@ const seeds = {
   "Lightning": [-0.1011, 0.9563],
   "Satellite Spiral": [-1.2559, 0.3815],
 };
-const want = Number(process.argv[2] ?? 3);
+const want = Number(process.argv[3] ?? 3);
 const out = [];
 for (const [name, [sx, sy]] of Object.entries(seeds)) {
+  if (process.argv[4] && process.argv[4] !== name) continue;
   let found = 0;
   for (let t = 0; t < 400 && found < want; t++) {
     let cx = fromNum(sx), cy = fromNum(sy), r = 10 ** (-2.5 - 2 * rand()), s, p;
-    for (let stage = 0; stage < 12; stage++) {
-      p = period(cx, cy, r, 4000);
+    for (let stage = 0; stage < 20; stage++) {
+      p = period(cx, cy, r, MAX_PERIOD);
       const c = p && newton(cx, cy, p);
       if (!c) { s = null; break; }
       [cx, cy] = c;
@@ -102,8 +106,8 @@ for (const [name, [sx, sy]] of Object.entries(seeds)) {
       const l10 = s.log2 * Math.LOG10E * Math.LN2;
       // Not finite or not tiny: Newton slid to a shorter-period nucleus elsewhere.
       if (!Number.isFinite(l10) || l10 > -2) break;
-      if (l10 < -28.5) {
-        if (l10 > -31 && stage >= 2) {
+      if (l10 < 1.5 - DIGITS) {
+        if (l10 > -1.04 * DIGITS && stage >= 2) {
           found++;
           const angle = Math.atan2(Math.sin(s.angle), Math.cos(s.angle));
           out.push({ name, re: decimal(cx), im: decimal(cy), period: p, sizeLog2: s.log2, sizeAngle: angle, stages: stage + 1 });

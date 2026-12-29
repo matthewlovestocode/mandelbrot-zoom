@@ -1,4 +1,4 @@
-import { referenceOrbit, selfSimilarOffset, type Target } from "./orbit";
+import { buildReference, selfSimilarOffset, type Scaled, type Target } from "./orbit";
 import { linearStops } from "./palettes";
 import { COLOR, DISPLAY, DOWNSAMPLE, ITERATE } from "./shaders";
 
@@ -11,8 +11,11 @@ const FADE = 1.5;
 const MAX_KEYFRAME_PIXELS = 2_400_000;
 const CACHE = 9;
 const LOOKAHEAD = 3;
+/** GPU time to spend on a keyframe before letting the display draw. */
+const SLICE_MS = 10;
 const MAX_ITERATIONS = 200_000;
-const PIXEL_BYTES = 24;
+const PIXEL_BYTES = 32;
+const PARAM_BYTES = 64 + 6 * 16;
 /** Uniform block for the display shader: a 16-byte header, then six 32-byte layers. */
 const VIEW_BYTES = 16 + 6 * 32;
 
@@ -26,6 +29,8 @@ type Keyframe = {
 type Job = {
   frame: Keyframe;
   iterations: number;
+  /** Batch size for the next slice. */
+  steps: number;
   lastProgress: number;
   remaining: number;
 };
@@ -56,14 +61,17 @@ export class ZoomRenderer {
   private readback: GPUBuffer;
   private blank: GPUTexture;
   private orbit?: GPUBuffer;
+  private skips?: GPUBuffer;
+  private levelStart: number[] = [];
   private pixels?: GPUBuffer;
 
   private target!: Target;
-  private offset: [number, number] = [0, 0];
+  private offset: Scaled = { x: 0, y: 0, exp: 0 };
   private frames: Keyframe[] = [];
   private job: Job | null = null;
   private busy = false;
-  private steps = 256;
+  /** Batch size for a keyframe's first slice, when every pixel is still active. */
+  private firstSteps = 64;
   private size = { w: 0, h: 0, ratio: 1 };
   private raf = 0;
   private last = 0;
@@ -116,7 +124,7 @@ export class ZoomRenderer {
     this.sampler = device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear" });
 
     const { UNIFORM, STORAGE, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
-    this.params = device.createBuffer({ size: 64, usage: UNIFORM | COPY_DST });
+    this.params = device.createBuffer({ size: PARAM_BYTES, usage: UNIFORM | COPY_DST });
     this.paletteBuffer = device.createBuffer({ size: 96, usage: UNIFORM | COPY_DST });
     this.viewBuffer = device.createBuffer({ size: VIEW_BYTES, usage: UNIFORM | COPY_DST });
     this.counter = device.createBuffer({ size: 4, usage: STORAGE | COPY_DST | COPY_SRC });
@@ -155,15 +163,23 @@ export class ZoomRenderer {
   setTarget(target: Target) {
     this.target = target;
     this.offset = selfSimilarOffset(target);
-    const orbit = referenceOrbit(target);
+    const { orbit, skips, levelStart } = buildReference(target);
+    this.levelStart = levelStart;
     this.orbit?.destroy();
-    this.orbit = this.device.createBuffer({
-      size: orbit.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    this.device.queue.writeBuffer(this.orbit, 0, orbit);
+    this.skips?.destroy();
+    this.orbit = this.upload(orbit);
+    this.skips = this.upload(skips);
     this.depth = LAP_START;
     this.clear();
+  }
+
+  private upload(data: ArrayBuffer | Float32Array<ArrayBuffer>) {
+    const buffer = this.device.createBuffer({
+      size: data.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(buffer, 0, data);
+    return buffer;
   }
 
   setPalette(name: string) {
@@ -267,7 +283,7 @@ export class ZoomRenderer {
         }),
       };
       this.frames.push(frame);
-      this.job = { frame, iterations: 0, lastProgress: 0, remaining: w * h };
+      this.job = { frame, iterations: 0, steps: this.firstSteps, lastProgress: 0, remaining: w * h };
     }
     this.advance(this.job).catch((e) => {
       if (!this.destroyed) this.onError(String(e));
@@ -280,22 +296,29 @@ export class ZoomRenderer {
     try {
       const { device } = this;
       const { w, h } = this.size;
-      const steps = this.steps;
-      const data = new ArrayBuffer(64);
+      const { steps } = job;
+      const first = job.iterations === 0;
+      const data = new ArrayBuffer(PARAM_BYTES);
       const u = new Uint32Array(data);
+      const i = new Int32Array(data);
       const f = new Float32Array(data);
-      const a = this.angle(job.frame.key);
+      const key = job.frame.key;
+      const a = this.angle(key);
+      const shift = 2 ** Math.max(-1000, this.offset.exp + key);
       u.set([w, h, steps, this.target.period]);
-      f.set([...this.offset, Math.cos(a), Math.sin(a)], 4);
-      f[8] = (2 * BASE_RADIUS * 2 ** -job.frame.key) / Math.min(w, h);
-      u[9] = job.iterations === 0 ? 1 : 0;
-      const nearCopy = job.frame.key > this.lapLength - 8;
+      f.set([this.offset.x * shift, this.offset.y * shift, Math.cos(a), Math.sin(a)], 4);
+      f[8] = (2 * BASE_RADIUS) / Math.min(w, h);
+      i[9] = -key;
+      u[10] = job.iterations === 0 ? 1 : 0;
+      u[11] = this.levelStart.length;
+      const nearCopy = key > this.lapLength - 8;
       if (nearCopy) {
-        const s = 2 ** -this.target.sizeLog2;
-        f.set([0, 0, s * Math.cos(this.target.sizeAngle), -s * Math.sin(this.target.sizeAngle)], 10);
-      } else if (job.frame.key < 14) {
-        f.set([Number(this.target.re), Number(this.target.im), 1, 0], 10);
+        const s = 2 ** (-key - this.target.sizeLog2);
+        f.set([0, 0, s * Math.cos(this.target.sizeAngle), -s * Math.sin(this.target.sizeAngle)], 12);
+      } else if (key < 14) {
+        f.set([Number(this.target.re), Number(this.target.im), 2 ** -key, 0], 12);
       }
+      u.set(this.levelStart, 16);
       device.queue.writeBuffer(this.params, 0, data);
 
       const encoder = device.createCommandEncoder();
@@ -312,6 +335,7 @@ export class ZoomRenderer {
             { binding: 2, resource: { buffer: this.pixels! } },
             { binding: 3, resource: { buffer: this.counter } },
             { binding: 4, resource: job.frame.raw.createView() },
+            { binding: 5, resource: { buffer: this.skips! } },
           ],
         }),
       );
@@ -324,7 +348,11 @@ export class ZoomRenderer {
       const remaining = new Uint32Array(this.readback.getMappedRange())[0];
       this.readback.unmap();
       const elapsed = performance.now() - begin;
-      this.steps = Math.round(Math.min(4096, Math.max(16, steps * Math.min(2, Math.max(0.5, 12 / elapsed)))));
+      // Batches grow as pixels finish. The first one is tuned separately, because starting a full
+      // frame with the large batches that suit a nearly finished one would freeze the display.
+      const factor = Math.min(2, Math.max(0.2, SLICE_MS / elapsed));
+      job.steps = Math.round(Math.min(4096, Math.max(8, steps * factor)));
+      if (first) this.firstSteps = Math.min(256, job.steps);
 
       if (this.job !== job) return; // cancelled while the GPU was working
       const total = w * h;

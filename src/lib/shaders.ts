@@ -1,36 +1,74 @@
-// Perturbation: each pixel tracks only its small offset dz from a high-precision reference
-// orbit Z, which 32-bit floats can hold down to about 1e-30.
+// Perturbation: each pixel tracks only its small offset from a high-precision reference orbit.
+// Offsets go far below the smallest float, so they carry a separate exponent (Scaled).
 export const ITERATE = /* wgsl */ `
 struct Params {
   size: vec2u,
   steps: u32,
   period: u32,
+  // Pixel offset from the reference: (offset + rotated pixel * pixel) * 2^exp.
   offset: vec2f,
   rot: vec2f,
   pixel: f32,
+  exp: i32,
   reset: u32,
+  levels: u32,
   // Maps an offset to coordinates of the full set or its tiny copy; zero when neither is in view.
   origin: vec2f,
   toSet: vec2f,
+  levelStart: array<vec4u, 6>,
+}
+struct Scaled {
+  m: vec2f,
+  e: i32,
 }
 struct Pixel {
   dz: vec2f,
   der: vec2f, // dz/dc, in units of one pixel
+  dzExp: i32,
+  derExp: i32,
   ref_: u32,
   iter: u32,
 }
+struct Skip {
+  a: vec2f,
+  b: vec2f,
+  aExp: i32,
+  bExp: i32,
+  maxZ: i32, // log2 limits on the offsets this shortcut is valid for
+  maxC: i32,
+}
 const DONE = 0xffffffffu;
+const MIN_LEVEL = 3u;
 
 @group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read> orbit: array<vec2f>;
+@group(0) @binding(1) var<storage, read> orbit: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> pixels: array<Pixel>;
 @group(0) @binding(3) var<storage, read_write> remaining: atomic<u32>;
 @group(0) @binding(4) var image: texture_storage_2d<rg32float, write>;
+@group(0) @binding(5) var<storage, read> skips: array<Skip>;
 
 fn mul(a: vec2f, b: vec2f) -> vec2f {
   return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 fn big(a: vec2f) -> f32 { return max(abs(a.x), abs(a.y)); }
+
+// 2^e, flushing to zero below the float range.
+fn pow2(e: i32) -> f32 {
+  return bitcast<f32>(u32(clamp(e, -127, 127) + 127) << 23u);
+}
+fn exponent(v: f32) -> i32 {
+  return i32((bitcast<u32>(v) >> 23u) & 255u) - 127;
+}
+// Brings the mantissa near 1. The exponent stops at that of the pixel offset, which is about to
+// be added anyway, so that adding it never overflows.
+fn normalize_(a: Scaled) -> Scaled {
+  let e = max(a.e + exponent(big(a.m)), P.exp - 16);
+  return Scaled(a.m * pow2(a.e - e), e);
+}
+fn add(a: Scaled, b: Scaled) -> Scaled {
+  let e = max(a.e, b.e);
+  return Scaled(a.m * pow2(a.e - e) + b.m * pow2(b.e - e), e);
+}
 
 // The two largest solid regions, which would otherwise run to the iteration limit.
 fn solid(c: vec2f) -> bool {
@@ -45,44 +83,122 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= P.size)) { return; }
   let at = id.y * P.size.x + id.x;
   var s: Pixel;
+  s.dzExp = P.exp;
+  s.derExp = P.exp;
   if (P.reset == 0u) { s = pixels[at]; }
   if (s.ref_ == DONE) { return; }
 
   let px = (vec2f(id.xy) + 0.5 - 0.5 * vec2f(P.size)) * vec2f(1.0, -1.0);
-  let dc = P.offset + mul(px, P.rot) * P.pixel;
-  if (P.reset == 1u && any(P.toSet != vec2f(0.0)) && solid(P.origin + mul(dc, P.toSet))) {
+  let dc = Scaled(P.offset + mul(px, P.rot) * P.pixel, P.exp);
+  let pixel = Scaled(vec2f(P.pixel, 0.0), P.exp);
+  if (P.reset == 1u && any(P.toSet != vec2f(0.0)) && solid(P.origin + mul(dc.m, P.toSet))) {
     textureStore(image, id.xy, vec4f(-1.0, 0.0, 0.0, 0.0));
     s.ref_ = DONE;
     pixels[at] = s;
     return;
   }
-  var Z = orbit[s.ref_];
+
+  let dcLog = P.exp + exponent(big(dc.m)) + 2;
+  var dz = Scaled(s.dz, s.dzExp);
+  var der = Scaled(s.der, s.derExp);
+  var n = s.ref_;
+  var iter = s.iter;
+  var Z = orbit[n];
+  // Factors that only change when an exponent does.
+  var dzScale = pow2(dz.e);
+  var dcIn = dc.m * pow2(dc.e - dz.e);
+  var pixelIn = pixel.m * pow2(pixel.e - der.e);
+
   for (var i = 0u; i < P.steps; i++) {
-    let der = 2.0 * mul(Z + s.dz, s.der) + vec2f(P.pixel, 0.0);
-    if (big(der) < 1e18) { s.der = der; }
-    s.dz = mul(2.0 * Z + s.dz, s.dz) + dc;
-    s.ref_ += 1u;
-    if (s.ref_ == P.period) { s.ref_ = 0u; }
-    s.iter += 1u;
-    Z = orbit[s.ref_];
-    let z = Z + s.dz;
-    let m = dot(z, z);
-    if (m > 1e4) {
-      let smooth_ = f32(s.iter) + 1.0 - log2(0.5 * log2(m));
-      // Estimated distance to the set, in pixels.
-      let dist = sqrt(m) * log(m) / max(length(s.der), 1e-20);
-      textureStore(image, id.xy, vec4f(smooth_, dist, 0.0, 0.0));
-      pixels[at].ref_ = DONE;
-      return;
+    var rescaled = false;
+    // Take the longest shortcut that starts here and is valid for this offset.
+    var level = 0u;
+    if (n > 0u && P.levels > 0u && ((n - 1u) & 7u) == 0u) {
+      let dzLog = dz.e + exponent(big(dz.m)) + 2;
+      var best: u32;
+      for (var l = 0u; l < P.levels; l++) {
+        let shift = l + MIN_LEVEL;
+        let k = (n - 1u) >> shift;
+        if ((k << shift) != n - 1u || 1u + ((k + 1u) << shift) > P.period) { break; }
+        let j = P.levelStart[l / 4u][l % 4u] + k;
+        if (dzLog > skips[j].maxZ || dcLog > skips[j].maxC) { break; }
+        best = j;
+        level = shift;
+      }
+      if (level > 0u) {
+        let k = skips[best];
+        dz = normalize_(add(Scaled(mul(k.a, dz.m), k.aExp + dz.e), Scaled(mul(k.b, dc.m), k.bExp + dc.e)));
+        der = normalize_(add(Scaled(mul(k.a, der.m), k.aExp + der.e), Scaled(k.b * P.pixel, k.bExp + P.exp)));
+        rescaled = true;
+      }
     }
+    if (level == 0u) {
+      if (Z.z == 0.0) {
+        let d = dz.m * dzScale;
+        der.m = 2.0 * mul(Z.xy + d, der.m) + pixelIn;
+        dz.m = mul(2.0 * Z.xy + d, dz.m) + dcIn;
+        if (max(big(dz.m), big(der.m)) > 1e9) {
+          dz = normalize_(dz);
+          der = normalize_(der);
+          rescaled = true;
+        }
+      } else {
+        // The reference is passing very close to zero, so everything needs an exponent.
+        let ref_ = Scaled(Z.xy, i32(Z.z));
+        let z = add(ref_, dz);
+        let t = add(Scaled(2.0 * ref_.m, ref_.e), dz);
+        der = normalize_(add(Scaled(2.0 * mul(z.m, der.m), z.e + der.e), pixel));
+        dz = normalize_(add(Scaled(mul(t.m, dz.m), t.e + dz.e), dc));
+        rescaled = true;
+      }
+    }
+    n += 1u << level;
+    iter += 1u << level;
+    if (n == P.period) { n = 0u; }
+    Z = orbit[n];
+
+    if (rescaled) {
+      dzScale = pow2(dz.e);
+      dcIn = dc.m * pow2(dc.e - dz.e);
+      pixelIn = pixel.m * pow2(pixel.e - der.e);
+    }
+
     // Rebase onto the start of the reference before precision is lost.
-    if (big(z) < big(s.dz)) {
-      s.dz = z;
-      s.ref_ = 0u;
-      Z = vec2f(0.0);
+    var rebase = false;
+    if (Z.z == 0.0) {
+      let d = dz.m * dzScale;
+      let z = Z.xy + d;
+      let m = dot(z, z);
+      if (m > 1e4) {
+        let smooth_ = f32(iter) + 1.0 - log2(0.5 * log2(m));
+        // Estimated distance to the set, in pixels.
+        let slope = max(length(der.m), 1e-20) * pow2(clamp(der.e, -60, 60));
+        textureStore(image, id.xy, vec4f(smooth_, sqrt(m) * log(m) / slope, 0.0, 0.0));
+        pixels[at].ref_ = DONE;
+        return;
+      }
+      if (big(z) < big(d)) {
+        dz = Scaled(z, 0);
+        rebase = true;
+      }
+    } else if (n > 0u) {
+      let e = max(i32(Z.z), dz.e);
+      let d = dz.m * pow2(dz.e - e);
+      let z = Z.xy * pow2(i32(Z.z) - e) + d;
+      if (big(z) < big(d)) {
+        dz = Scaled(z, e);
+        rebase = true;
+      }
+    }
+    if (rebase) {
+      dz = normalize_(dz);
+      n = 0u;
+      Z = orbit[0];
+      dzScale = pow2(dz.e);
+      dcIn = dc.m * pow2(dc.e - dz.e);
     }
   }
-  pixels[at] = s;
+  pixels[at] = Pixel(dz.m, der.m, dz.e, der.e, n, iter);
   if (P.reset == 1u) { textureStore(image, id.xy, vec4f(-1.0, 0.0, 0.0, 0.0)); }
   atomicAdd(&remaining, 1u);
 }`;
