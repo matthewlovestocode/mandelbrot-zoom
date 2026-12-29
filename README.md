@@ -20,3 +20,5 @@ repository. Later pushes to the default branch redeploy it.
   with a separate exponent so that offsets near 1e-100 still fit.
 - `src/lib/renderer.ts` renders one keyframe per 2x of zoom ahead of time, then scales and blends them.
 - Each destination is the centre of a tiny copy of the whole set, which is what the loop fades through.
+- The **3D** button tilts the camera over the same keyframes, drawn as terrain. Height is the distance
+  from the set, which scales with the zoom, so the landscape is equally steep at every depth.

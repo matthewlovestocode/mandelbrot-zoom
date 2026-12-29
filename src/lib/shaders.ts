@@ -182,7 +182,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       let z = Z.xy + d;
       let m = dot(z, z);
       if (m > 1e4) {
-        let smooth_ = f32(iter) + 1.0 - log2(0.5 * log2(m));
+        let smooth_ = max(0.0, f32(iter) + 1.0 - log2(0.5 * log2(m))); // negative means inside
         // Estimated distance to the set, in pixels.
         let slope = max(length(der.m), 1e-20) * pow2(clamp(der.e, -60, 60));
         textureStore(image, xy, vec4f(smooth_, sqrt(m) * log(m) / slope, 0.0, 0.0));
@@ -219,22 +219,80 @@ const FULLSCREEN = /* wgsl */ `
   return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
 }`;
 
-export const COLOR = /* wgsl */ `
-${FULLSCREEN}
+const PAINT = /* wgsl */ `
 struct Palette { stops: array<vec4f, 6> }
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> palette: Palette;
 
-@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let v = textureLoad(image, vec2i(pos.xy), 0).xy;
-  if (v.x < 0.0) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+fn paint(v: vec2f) -> vec3f {
+  if (v.x < 0.0) { return vec3f(0.0); }
   // Square root keeps bands visible at depth, where counts are large but vary little.
-  let t = fract(0.22 * sqrt(max(v.x, 0.0)) + 0.1) * 6.0;
+  let t = fract(0.22 * sqrt(v.x) + 0.1) * 6.0;
   let i = u32(t);
   let c = mix(palette.stops[i % 6u], palette.stops[(i + 1u) % 6u], smoothstep(0.0, 1.0, fract(t)));
   // Darken right next to the set so thin filaments stay crisp instead of noisy.
   let edge = smoothstep(0.0, 1.0, sqrt(clamp(v.y * 0.35, 0.0, 1.0)));
-  return vec4f(c.rgb * mix(0.12, 1.0, edge), 1.0);
+  return c.rgb * mix(0.12, 1.0, edge);
+}`;
+
+export const COLOR = /* wgsl */ `
+${FULLSCREEN}
+${PAINT}
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  return vec4f(paint(textureLoad(image, vec2i(pos.xy), 0).xy), 1.0);
+}`;
+
+// The 3D version of COLOR: sunlit color, with the height of the terrain in alpha.
+// The set is the high ground, at height 0, and everything else falls away in proportion to its
+// distance from the set. A distance scales with the zoom, so the slopes look alike at any depth.
+export const TERRAIN_COLOR = /* wgsl */ `
+${FULLSCREEN}
+${PAINT}
+struct Relief { floor_: f32 } // depth, in half view heights, that the far plain levels out at
+@group(0) @binding(2) var<uniform> relief: Relief;
+const STEEPNESS = 0.4;
+const SUN = vec3f(-0.62, -0.42, 0.66);
+
+fn height(at: vec2i, size: vec2i) -> f32 {
+  let v = textureLoad(image, clamp(at, vec2i(0), size - 1), 0).xy;
+  let d = min(v.y * 2.0 / f32(min(size.x, size.y)), 100.0);
+  return -STEEPNESS * d * relief.floor_ / (d + relief.floor_);
+}
+// Interpolated by hand, since this texture format cannot be filtered.
+fn smoothHeight(at: vec2f, size: vec2i) -> f32 {
+  let p = at - 0.5;
+  let i = vec2i(floor(p));
+  let f = fract(p);
+  return mix(
+    mix(height(i, size), height(i + vec2i(1, 0), size), f.x),
+    mix(height(i + vec2i(0, 1), size), height(i + 1, size), f.x),
+    f.y,
+  );
+}
+
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let size = vec2i(textureDimensions(image));
+  let at = vec2i(pos.xy);
+  let texel = 2.0 / f32(min(size.x, size.y));
+  let h = height(at, size);
+  let slope = vec2f(
+    height(at + vec2i(1, 0), size) - height(at - vec2i(1, 0), size),
+    height(at + vec2i(0, 1), size) - height(at - vec2i(0, 1), size),
+  ) / (2.0 * texel);
+  let sun = normalize(SUN);
+  let normal = normalize(vec3f(-slope, 1.0));
+
+  // Look towards the sun for a ridge that blocks it, in growing steps.
+  var lit = 1.0;
+  var reach = 1.5 * texel;
+  for (var i = 0; i < 12; i++) {
+    let there = smoothHeight(pos.xy + sun.xy * reach / texel, size);
+    lit = min(lit, 1.0 + 5.0 * (h + sun.z * reach - there) / reach);
+    reach *= 1.6;
+  }
+  let direct = max(dot(normal, sun), 0.0) * clamp(lit, 0.0, 1.0);
+  let light = vec3f(0.24, 0.28, 0.36) * (0.5 + 0.5 * normal.z) + vec3f(1.3, 1.2, 1.05) * direct;
+  return vec4f(paint(textureLoad(image, at, 0).xy) * light, h);
 }`;
 
 export const DOWNSAMPLE = /* wgsl */ `
@@ -291,5 +349,123 @@ fn over(base: vec3f, tex: texture_2d<f32>, l: Layer, p: vec2f, feather: f32) -> 
     a = mix(a, b, view.fade);
   }
   let srgb = select(1.055 * pow(a, vec3f(1.0 / 2.4)) - 0.055, a * 12.92, a <= vec3f(0.0031308));
+  return vec4f(srgb, 1.0);
+}`;
+
+// Flies a tilted camera over the keyframes, using their alpha as height. Lengths are in units of
+// half the shorter side of the screen, and the zoom target is the origin.
+export const TERRAIN = /* wgsl */ `
+${FULLSCREEN}
+struct Layer {
+  rot: vec2f,
+  scale: f32,
+  texels: f32, // per unit of length
+  @size(16) weight: f32,
+}
+struct View {
+  canvas: vec2f,
+  fade: f32,
+  relief: f32, // 0 is flat, 1 is full height
+  pitch: vec2f, // cosine and sine of the angle the camera looks down at
+  lens: f32, // tangent of half the field of view across the shorter side
+  layers: array<Layer, 10>, // two groups of five, widest first
+}
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var t0: texture_2d<f32>;
+@group(0) @binding(3) var t1: texture_2d<f32>;
+@group(0) @binding(4) var t2: texture_2d<f32>;
+@group(0) @binding(5) var t3: texture_2d<f32>;
+@group(0) @binding(6) var t4: texture_2d<f32>;
+@group(0) @binding(7) var t5: texture_2d<f32>;
+@group(0) @binding(8) var t6: texture_2d<f32>;
+@group(0) @binding(9) var t7: texture_2d<f32>;
+@group(0) @binding(10) var t8: texture_2d<f32>;
+@group(0) @binding(11) var t9: texture_2d<f32>;
+
+const HAZE = vec3f(0.03, 0.04, 0.06);
+// Steepest slope the ray marcher allows for.
+const MAX_SLOPE = 1.3;
+
+// Adds a keyframe below finer ones. Color and height are weighted by the coverage in w.
+struct Ground {
+  color: vec3f,
+  height: f32,
+  cover: f32,
+}
+fn under(s: Ground, tex: texture_2d<f32>, l: Layer, p: vec2f, footprint: f32) -> Ground {
+  if (l.weight <= 0.0 || s.cover > 0.995) { return s; }
+  let q = vec2f(p.x * l.rot.x - p.y * l.rot.y, p.x * l.rot.y + p.y * l.rot.x) * l.scale;
+  let n = q * 0.5 * min(view.canvas.x, view.canvas.y) / view.canvas;
+  let inside = 0.5 - max(abs(n.x), abs(n.y));
+  if (inside <= 0.0) { return s; }
+  let c = textureSampleLevel(tex, samp, n + 0.5, max(0.0, log2(footprint * l.texels)));
+  let w = (1.0 - s.cover) * smoothstep(0.0, 0.1, inside);
+  return Ground(s.color + w * c.rgb, s.height + w * c.a / l.scale, s.cover + w);
+}
+fn lap0(p: vec2f, footprint: f32) -> Ground {
+  var s = Ground(vec3f(0.0), 0.0, 0.0);
+  s = under(s, t4, view.layers[4], p, footprint);
+  s = under(s, t3, view.layers[3], p, footprint);
+  s = under(s, t2, view.layers[2], p, footprint);
+  s = under(s, t1, view.layers[1], p, footprint);
+  s = under(s, t0, view.layers[0], p, footprint);
+  return s;
+}
+fn lap1(p: vec2f, footprint: f32) -> Ground {
+  var s = Ground(vec3f(0.0), 0.0, 0.0);
+  s = under(s, t9, view.layers[9], p, footprint);
+  s = under(s, t8, view.layers[8], p, footprint);
+  s = under(s, t7, view.layers[7], p, footprint);
+  s = under(s, t6, view.layers[6], p, footprint);
+  s = under(s, t5, view.layers[5], p, footprint);
+  return s;
+}
+fn ground(p: vec2f, footprint: f32) -> Ground {
+  var a = lap0(p, footprint);
+  if (view.fade > 0.0) {
+    let b = lap1(p, footprint);
+    a = Ground(mix(a.color, b.color, view.fade), mix(a.height, b.height, view.fade), mix(a.cover, b.cover, view.fade));
+  }
+  // Only color fades out at the edge of the widest keyframe. Fading height would build a wall there.
+  a.height *= view.relief / max(a.cover, 1e-4);
+  return a;
+}
+
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let half_ = 0.5 * min(view.canvas.x, view.canvas.y);
+  let s = (pos.xy - 0.5 * view.canvas) / half_ * view.lens;
+  let c = view.pitch.x;
+  let d = view.pitch.y;
+  let eye = vec3f(0.0, c, d) / view.lens;
+  let ray = normalize(vec3f(s.x, -c + s.y * d, -d - s.y * c));
+  let spread = view.lens / half_; // width of a pixel per unit of distance
+
+  // Nothing rises above height 0, so start there.
+  let start = eye.z / max(-ray.z, 0.02);
+  var t = start;
+  var lastT = t;
+  var lastGap = 0.0;
+  let approach = 1.0 / (max(-ray.z, 0.02) + MAX_SLOPE * view.relief * length(ray.xy));
+  for (var i = 0; i < 56; i++) {
+    let at = eye + ray * t;
+    let g = ground(at.xy, t * spread);
+    if (g.cover < 1e-3) { break; } // past the last keyframe
+    let gap = at.z - g.height;
+    if (gap < 0.4 * t * spread) {
+      // Close the rest by extrapolating; stopping short here shows up as faint stripes.
+      let closing = (lastGap - gap) / max(t - lastT, 1e-6);
+      if (i > 0 && gap > 0.0) { t += min(gap / max(closing, 1e-3), 4.0 * t * spread); }
+      break;
+    }
+    lastT = t;
+    lastGap = gap;
+    t += gap * approach;
+  }
+  let g = ground((eye + ray * t).xy, t * spread);
+  let far = smoothstep(1.3, 3.6, t * view.lens) * view.relief;
+  var color = mix(HAZE, g.color + HAZE * (1.0 - g.cover), 1.0 - 0.75 * far);
+  color = min(color, vec3f(1.0));
+  let srgb = select(1.055 * pow(color, vec3f(1.0 / 2.4)) - 0.055, color * 12.92, color <= vec3f(0.0031308));
   return vec4f(srgb, 1.0);
 }`;

@@ -1,6 +1,6 @@
 import { buildReference, selfSimilarOffset, type Scaled, type Target } from "./orbit";
 import { linearStops } from "./palettes";
-import { COLOR, DISPLAY, DOWNSAMPLE, ITERATE } from "./shaders";
+import { COLOR, DISPLAY, DOWNSAMPLE, ITERATE, TERRAIN, TERRAIN_COLOR } from "./shaders";
 
 /** Half the height of the view at depth 0. Each unit of depth is a 2x zoom. */
 const BASE_RADIUS = 8;
@@ -23,12 +23,25 @@ const PIXEL_BYTES = 32;
 const PARAM_BYTES = 64 + 6 * 16 + 16;
 /** Uniform block for the display shader: a 16-byte header, then six 32-byte layers. */
 const VIEW_BYTES = 16 + 6 * 32;
+const TERRAIN_VIEW_BYTES = 32 + 10 * 32;
+/** Wider keyframes that the tilted view needs behind the current one. */
+const LOOKBACK = 2;
+/** Seconds the camera takes to tilt into or out of 3D. */
+const TILT_SECONDS = 1.4;
+/** Distance from the set, in units of c, at which the terrain starts to level out. */
+const PLAIN = 1.5;
+/** Resolutions the 3D view can fall back to, and the GPU time per frame it aims for. */
+const RENDER_SCALES = [1, 0.8, 0.65, 0.5, 0.4];
+const TERRAIN_MS = 8;
+const TIMING_INTERVAL_MS = 250;
 
 type Keyframe = {
   key: number;
   ready: boolean;
   raw: GPUTexture;
   color: GPUTexture;
+  /** Uniforms for the 3D paint pass. */
+  relief: GPUBuffer;
 };
 
 type Job = {
@@ -60,10 +73,14 @@ export class ZoomRenderer {
   private colorize: GPURenderPipeline;
   private downsample: GPURenderPipeline;
   private display: GPURenderPipeline;
+  private colorizeTerrain: GPURenderPipeline;
+  private downsampleTerrain: GPURenderPipeline;
+  private terrain: GPURenderPipeline;
   private sampler: GPUSampler;
   private params: GPUBuffer;
   private paletteBuffer: GPUBuffer;
   private viewBuffer: GPUBuffer;
+  private terrainView: GPUBuffer;
   private counter: GPUBuffer;
   private readback: GPUBuffer;
   private blank: GPUTexture;
@@ -82,8 +99,20 @@ export class ZoomRenderer {
   /** Batch size for a keyframe's first slice, when every pixel is still active. */
   private firstSteps = 64;
   private size = { w: 0, h: 0 };
+  /** Full canvas resolution; the 3D view may draw fewer pixels than this. */
+  private full = { w: 0, h: 0 };
+  private coarse = window.matchMedia("(pointer: coarse)").matches;
+  private want3D = false;
+  /** Whether keyframes are currently painted as terrain. Stays on until the camera is level. */
+  private relief = false;
+  /** 0 is the flat view, 1 the fully tilted one. */
+  private tilt = 0;
+  private renderScale = this.coarse ? 2 : 0;
+  private timing = { pending: false, average: 0, samples: 0, last: 0 };
+  /** GPU time the 3D view takes per frame. */
+  private viewMs = 0;
   /** Fraction of the full keyframe pixel count currently used. Phones start lower, then adapt. */
-  private detail = window.matchMedia("(pointer: coarse)").matches ? 0.4 : 1;
+  private detail = this.coarse ? 0.4 : 1;
   private raf = 0;
   private last = 0;
   private pace = 1;
@@ -127,9 +156,14 @@ export class ZoomRenderer {
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: {} },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: {} },
       ],
     });
-    this.colorize = pass(COLOR, "rgba8unorm-srgb", device.createPipelineLayout({ bindGroupLayouts: [colorLayout] }));
+    const paintLayout = device.createPipelineLayout({ bindGroupLayouts: [colorLayout] });
+    this.colorize = pass(COLOR, "rgba8unorm-srgb", paintLayout);
+    this.colorizeTerrain = pass(TERRAIN_COLOR, "rgba16float", paintLayout);
+    this.downsampleTerrain = pass(DOWNSAMPLE, "rgba16float");
+    this.terrain = pass(TERRAIN, format);
     this.downsample = pass(DOWNSAMPLE, "rgba8unorm-srgb");
     this.display = pass(DISPLAY, format);
     this.sampler = device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear" });
@@ -138,6 +172,7 @@ export class ZoomRenderer {
     this.params = device.createBuffer({ size: PARAM_BYTES, usage: UNIFORM | COPY_DST });
     this.paletteBuffer = device.createBuffer({ size: 96, usage: UNIFORM | COPY_DST });
     this.viewBuffer = device.createBuffer({ size: VIEW_BYTES, usage: UNIFORM | COPY_DST });
+    this.terrainView = device.createBuffer({ size: TERRAIN_VIEW_BYTES, usage: UNIFORM | COPY_DST });
     this.counter = device.createBuffer({ size: 4, usage: STORAGE | COPY_DST | COPY_SRC });
     this.readback = device.createBuffer({ size: 4, usage: MAP_READ | COPY_DST });
     this.blank = device.createTexture({
@@ -200,6 +235,34 @@ export class ZoomRenderer {
     this.device.queue.submit([encoder.finish()]);
   }
 
+  /** Tilts the camera into a 3D landscape, or back to the flat view. */
+  set3D(on: boolean, animate = true) {
+    this.want3D = on;
+    if (on && !this.relief) this.repaintAll(true);
+    if (!animate) this.tilt = on ? 1 : 0;
+  }
+
+  /** The finished iterations are kept, so switching modes only has to paint them again. */
+  private repaintAll(relief: boolean) {
+    this.relief = relief;
+    const encoder = this.device.createCommandEncoder();
+    for (const f of this.frames) {
+      f.color.destroy();
+      f.color = this.colorTexture(f.raw.width, f.raw.height);
+      if (f.ready) this.paint(encoder, f);
+    }
+    this.device.queue.submit([encoder.finish()]);
+  }
+
+  private colorTexture(w: number, h: number) {
+    return this.device.createTexture({
+      size: [w, h],
+      format: this.relief ? "rgba16float" : "rgba8unorm-srgb",
+      mipLevelCount: Math.min(this.relief ? 5 : 3, 1 + Math.floor(Math.log2(Math.max(w, h)))),
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+  }
+
   private clear() {
     for (const f of this.frames) this.free(f);
     this.frames = [];
@@ -209,6 +272,7 @@ export class ZoomRenderer {
   private free(f: Keyframe) {
     f.raw.destroy();
     f.color.destroy();
+    f.relief.destroy();
   }
 
   private resize() {
@@ -216,9 +280,15 @@ export class ZoomRenderer {
     const limit = this.device.limits.maxTextureDimension2D;
     const w = Math.min(limit, Math.max(1, Math.round(this.canvas.clientWidth * dpr)));
     const h = Math.min(limit, Math.max(1, Math.round(this.canvas.clientHeight * dpr)));
-    if (w === this.canvas.width && h === this.canvas.height && this.pixels) return;
-    this.canvas.width = w;
-    this.canvas.height = h;
+    const scale = this.relief ? RENDER_SCALES[this.renderScale] : 1;
+    const cw = Math.max(1, Math.round(w * scale));
+    const ch = Math.max(1, Math.round(h * scale));
+    if (cw !== this.canvas.width || ch !== this.canvas.height) {
+      this.canvas.width = cw;
+      this.canvas.height = ch;
+    }
+    if (w === this.full.w && h === this.full.h) return;
+    this.full = { w, h };
     // Slightly oversampled, because a keyframe is magnified up to 2x before the next takes over.
     const ratio = Math.min(1.4, Math.sqrt(MAX_KEYFRAME_PIXELS / (w * h)), limit / Math.max(w, h));
     this.size = { w: Math.max(1, Math.round(w * ratio)), h: Math.max(1, Math.round(h * ratio)) };
@@ -246,14 +316,18 @@ export class ZoomRenderer {
   /** Keyframes in the order they are needed. */
   private wanted(): number[] {
     const base = Math.floor(this.depth);
+    const back = this.relief ? LOOKBACK : 0;
     const keys: number[] = [];
-    for (let k = base; k <= base + LOOKAHEAD; k++) {
+    const want = (k: number) => {
       if (k <= Math.ceil(this.end)) keys.push(k);
       const next = Math.floor(k - this.lapLength);
       if (next >= 0) keys.push(next);
-    }
-    if (this.depth + LOOKAHEAD > this.end) keys.push(0, 1, 2, 3);
-    return [...new Set(keys)].filter((k) => k >= 0);
+    };
+    want(base);
+    for (let k = 1; k <= back; k++) want(base - k);
+    for (let k = 1; k <= LOOKAHEAD; k++) want(base + k);
+    if (this.depth + LOOKAHEAD > this.end) for (let k = -back; k <= 3; k++) keys.push(k);
+    return [...new Set(keys)].filter((k) => k >= -back);
   }
 
   private find(key: number) {
@@ -261,7 +335,7 @@ export class ZoomRenderer {
   }
 
   private schedule() {
-    if (this.busy) return;
+    if (this.busy || this.timingDue) return;
     const wanted = this.wanted();
     // Drop work that a jump in depth has made pointless.
     if (this.job && !wanted.includes(this.job.frame.key)) {
@@ -280,9 +354,13 @@ export class ZoomRenderer {
         this.free(old);
         this.frames = this.frames.filter((f) => f !== old);
       }
-      const w = Math.max(1, Math.round(this.size.w * Math.sqrt(this.detail)));
-      const h = Math.max(1, Math.round(this.size.h * Math.sqrt(this.detail)));
-      const { TEXTURE_BINDING, STORAGE_BINDING, RENDER_ATTACHMENT } = GPUTextureUsage;
+      // Terrain keyframes take more memory, and more of them are kept, so phones get a lower limit.
+      const detail = Math.sqrt(this.relief && this.coarse ? Math.min(0.5, this.detail) : this.detail);
+      const w = Math.max(1, Math.round(this.size.w * detail));
+      const h = Math.max(1, Math.round(this.size.h * detail));
+      const { TEXTURE_BINDING, STORAGE_BINDING } = GPUTextureUsage;
+      const relief = this.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this.device.queue.writeBuffer(relief, 0, new Float32Array([(PLAIN / BASE_RADIUS) * 2 ** Math.min(key, 40), 0, 0, 0]));
       const frame: Keyframe = {
         key,
         ready: false,
@@ -291,12 +369,8 @@ export class ZoomRenderer {
           format: "rg32float",
           usage: STORAGE_BINDING | TEXTURE_BINDING,
         }),
-        color: this.device.createTexture({
-          size: [w, h],
-          format: "rgba8unorm-srgb",
-          mipLevelCount: Math.min(3, 1 + Math.floor(Math.log2(Math.max(w, h)))),
-          usage: TEXTURE_BINDING | RENDER_ATTACHMENT,
-        }),
+        color: this.colorTexture(w, h),
+        relief,
       };
       this.frames.push(frame);
       this.job = { frame, iterations: 0, slice: 0, started: performance.now(), steps: this.firstSteps, lastProgress: 0, remaining: w * h };
@@ -367,9 +441,10 @@ export class ZoomRenderer {
       const remaining = new Uint32Array(this.readback.getMappedRange())[0];
       this.readback.unmap();
       const elapsed = performance.now() - begin;
+      // The 3D view shares the GPU, so its own time is allowed for.
       // Batches grow as pixels finish. The first one is tuned separately, because starting a full
       // frame with the large batches that suit a nearly finished one would freeze the display.
-      const factor = Math.min(2, Math.max(0.2, SLICE_MS / elapsed));
+      const factor = Math.min(2, Math.max(0.2, (SLICE_MS + (this.relief ? this.viewMs : 0)) / elapsed));
       job.steps = Math.round(Math.min(4096, Math.max(4, steps * factor)));
       if (first) this.firstSteps = Math.min(256, job.steps);
 
@@ -422,12 +497,13 @@ export class ZoomRenderer {
       pass.draw(3);
       pass.end();
     };
-    draw(this.colorize, 0, [
+    draw(this.relief ? this.colorizeTerrain : this.colorize, 0, [
       { binding: 0, resource: frame.raw.createView() },
       { binding: 1, resource: { buffer: this.paletteBuffer } },
+      { binding: 2, resource: { buffer: frame.relief } },
     ]);
     for (let level = 1; level < frame.color.mipLevelCount; level++) {
-      draw(this.downsample, level, [
+      draw(this.relief ? this.downsampleTerrain : this.downsample, level, [
         { binding: 0, resource: frame.color.createView({ baseMipLevel: level - 1, mipLevelCount: 1 }) },
         { binding: 1, resource: this.sampler },
       ]);
@@ -438,6 +514,8 @@ export class ZoomRenderer {
     if (this.destroyed) return;
     const dt = Math.min(0.1, (now - this.last) / 1000);
     this.last = now;
+    this.tilt = Math.min(1, Math.max(0, this.tilt + ((this.want3D ? 1 : -1) * dt) / TILT_SECONDS));
+    if (this.relief && !this.want3D && this.tilt === 0) this.repaintAll(false);
     this.resize();
 
     // Ease to a stop rather than zoom into a blur when the next keyframe is late.
@@ -449,7 +527,8 @@ export class ZoomRenderer {
     if (this.depth >= this.end) this.depth -= this.lapLength;
 
     this.schedule();
-    this.draw();
+    if (this.relief) this.drawTerrain();
+    else this.draw();
     this.onStatus({ depth: this.depth, waiting });
     this.raf = requestAnimationFrame(this.tick);
   };
@@ -478,22 +557,105 @@ export class ZoomRenderer {
       return true;
     };
     place(0, this.depth);
-    const fade = Math.min(1, Math.max(0, (this.depth - (this.end - FADE)) / (FADE * 0.9)));
+    const { fade } = this;
     const hasNext = fade > 0 && place(1, this.depth - this.lapLength);
-    f.set([width, height, hasNext ? fade * fade * (3 - 2 * fade) : 0]);
+    f.set([width, height, hasNext ? fade : 0]);
     this.device.queue.writeBuffer(this.viewBuffer, 0, data);
+    this.present(this.display, this.viewBuffer, textures);
+  }
 
+  /** How far the start of the next lap has faded in. */
+  private get fade() {
+    const t = Math.min(1, Math.max(0, (this.depth - (this.end - FADE)) / (FADE * 0.9)));
+    return t * t * (3 - 2 * t);
+  }
+
+  private drawTerrain() {
+    const { width, height } = this.canvas;
+    const data = new ArrayBuffer(TERRAIN_VIEW_BYTES);
+    const f = new Float32Array(data);
+    const textures: GPUTexture[] = Array(10).fill(this.blank);
+
+    const place = (group: number, depth: number) => {
+      const base = Math.max(...this.frames.filter((k) => k.ready && k.key <= depth).map((k) => k.key));
+      if (!Number.isFinite(base)) return false;
+      for (let i = 0; i < 5; i++) {
+        const frame = this.find(base - LOOKBACK + i);
+        if (!frame) continue;
+        const slot = group * 5 + i;
+        const turn = this.angle(frame.key) - this.angle(depth); // screen y points down
+        const scale = Math.max(1e-6, 2 ** (frame.key - depth));
+        const texels = (scale * Math.min(frame.raw.width, frame.raw.height)) / 2;
+        f.set([Math.cos(turn), Math.sin(turn), scale, texels, 1], 8 + slot * 8);
+        textures[slot] = frame.color;
+      }
+      return true;
+    };
+    place(0, this.depth);
+    const { fade } = this;
+    const hasNext = fade > 0 && place(1, this.depth - this.lapLength);
+    // After a jump the only keyframe may be far too wide. Its hills would be as tall as the zoom
+    // is deep, so keep the ground level until a closer one arrives.
+    const lag = this.depth - Math.max(...this.frames.filter((k) => k.ready && k.key <= this.depth).map((k) => k.key));
+    const relief = Math.min(1, Math.max(0, 3 - lag));
+
+    // The camera swings from straight above down to a pitch that keeps the horizon just out of
+    // view. It keeps its distance, so the untilted view matches the flat one.
+    const lens = Math.min(0.42, (0.6 * width) / height);
+    const lowest = Math.atan(lens * Math.max(1, height / width)) + 0.28;
+    const ease = this.tilt * this.tilt * (3 - 2 * this.tilt);
+    const pitch = Math.PI / 2 + (lowest - Math.PI / 2) * ease;
+    f.set([width, height, hasNext ? fade : 0, ease * relief, Math.cos(pitch), Math.sin(pitch), lens]);
+    this.device.queue.writeBuffer(this.terrainView, 0, data);
+    const timed = !this.busy && !this.timing.pending;
+    const begin = performance.now();
+    this.present(this.terrain, this.terrainView, textures);
+    if (timed) this.time(begin);
+  }
+
+  /** Keyframes pause for a moment now and then, so that the 3D view can be timed on its own. */
+  private get timingDue() {
+    return this.relief && performance.now() - this.timing.last > TIMING_INTERVAL_MS;
+  }
+
+  /** Picks a resolution for the 3D view that this GPU can draw in time. */
+  private time(begin: number) {
+    const { timing } = this;
+    timing.pending = true;
+    this.device.queue.onSubmittedWorkDone().then(
+      () => {
+        timing.pending = false;
+        if (this.busy) return; // a keyframe slice got in the way
+        timing.last = performance.now();
+        timing.samples++;
+        timing.average += (timing.last - begin - timing.average) / Math.min(timing.samples, 10);
+        this.viewMs = timing.average;
+        if (timing.samples < 6) return;
+        const cost = timing.average / RENDER_SCALES[this.renderScale] ** 2;
+        const best = RENDER_SCALES.findIndex((s) => cost * s * s < TERRAIN_MS);
+        const next = best < 0 ? RENDER_SCALES.length - 1 : best;
+        // Sharpen one step at a time and only with room to spare, so that it does not flicker.
+        if (next > this.renderScale) this.renderScale = next;
+        else if (next < this.renderScale && cost * RENDER_SCALES[this.renderScale - 1] ** 2 < TERRAIN_MS * 0.7) this.renderScale--;
+        else return;
+        timing.samples = timing.average = 0;
+      },
+      () => {},
+    );
+  }
+
+  private present(pipeline: GPURenderPipeline, view: GPUBuffer, textures: GPUTexture[]) {
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginRenderPass({
       colorAttachments: [{ view: this.context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" }],
     });
-    pass.setPipeline(this.display);
+    pass.setPipeline(pipeline);
     pass.setBindGroup(
       0,
       this.device.createBindGroup({
-        layout: this.display.getBindGroupLayout(0),
+        layout: pipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: { buffer: this.viewBuffer } },
+          { binding: 0, resource: { buffer: view } },
           { binding: 1, resource: this.sampler },
           ...textures.map((t, i) => ({ binding: i + 2, resource: t.createView() })),
         ],

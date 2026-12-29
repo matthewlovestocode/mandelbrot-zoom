@@ -33,6 +33,7 @@ export default function ZoomPlayer() {
   const [speed, setSpeed] = useState(0.8);
   const [target, setTarget] = useState(DEFAULT_TARGET);
   const [palette, setPalette] = useState(Object.keys(PALETTES)[0]);
+  const [terrain, setTerrain] = useState(false);
   const [idle, setIdle] = useState(false);
   const [started, setStarted] = useState(false);
   const [canFullscreen, setCanFullscreen] = useState(false);
@@ -127,6 +128,17 @@ export default function ZoomPlayer() {
       <div className="controls">
         <button className="play" onClick={toggle}>
           {playing ? "Pause" : "Play"}
+        </button>
+        <button
+          className="terrain"
+          aria-pressed={terrain}
+          onClick={() => {
+            setTerrain(!terrain);
+            const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            renderer.current?.set3D(!terrain, !still);
+          }}
+        >
+          3D
         </button>
         <label className="depth">
           Depth
